@@ -2,24 +2,43 @@ import Cocoa
 import ServiceManagement
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    // Icon states: green = running, red = error, grey = stopped
+    private enum AppState {
+        case running
+        case error
+        case stopped
+    }
+
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var timer: Timer?
     private var isServerRunning = false
     private var isInterceptorRunning = false
 
+    // Error tracking (accessed on main thread only)
+    private var lastError: String?          // set by failed actions (e.g. refresh script)
+    private var startRequestedAt: Date?     // set when user/autostart asks the server to start
+    private let startGracePeriod: TimeInterval = 15.0
+
     private let serverPort = 3000
+
+    // Paperclip server (managed alongside OpenCode)
+    private let paperclipPort = 3100
+    private let paperclipDir = "/Volumes/GCMC_user_data/Users/Gee/ai_lab/paperclip/cli/installs/npm/2026.1005.0"
+    private let paperclipEntry = "node_modules/@paperclipai/server/dist/index.js"
+    private let paperclipPattern = "paperclipai/server/dist/index.js"
+    private let paperclipLog = "/tmp/paperclip-server.log"
+    private var isPaperclipRunning = false
+    private var paperclipStatusMenuItem: NSMenuItem!
+
     private let interceptorDaemonPath = NSHomeDirectory() + "/Projects/interceptor/daemon/index.ts"
     private let refreshScriptPath = NSHomeDirectory() + "/bin/refresh-ollama-models"
+    private let refreshAllScriptPath = NSHomeDirectory() + "/bin/refresh-all-models"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Create the status bar item
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "OpenCode PAI")
-            button.image?.isTemplate = true
-        }
+        applyState(.stopped, detail: "Checking...")
 
         setupMenu()
 
@@ -35,6 +54,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        // The Paperclip server must not outlive this app.
+        stopPaperclip(wait: true)
     }
 
     private func setupMenu() {
@@ -50,6 +71,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         interceptorMenuItem.isEnabled = false
         menu.addItem(interceptorMenuItem)
 
+        // Paperclip Server Status
+        paperclipStatusMenuItem = NSMenuItem(title: "Paperclip Server: Checking...", action: nil, keyEquivalent: "")
+        paperclipStatusMenuItem.isEnabled = false
+        menu.addItem(paperclipStatusMenuItem)
+
         menu.addItem(NSMenuItem.separator())
 
         // Refresh Ollama Models
@@ -57,24 +83,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         refreshModelsItem.target = self
         menu.addItem(refreshModelsItem)
 
+        // Refresh All Models (Ollama + OpenCode Go + Zen free-only + Paperclip)
+        let refreshAllItem = NSMenuItem(title: "🔄 Refresh All Models", action: #selector(refreshAllModels), keyEquivalent: "")
+        refreshAllItem.target = self
+        menu.addItem(refreshAllItem)
+
         menu.addItem(NSMenuItem.separator())
 
-        // Start/Stop Server
-        let startStopItem = NSMenuItem(title: "Start Server", action: #selector(toggleServer), keyEquivalent: "s")
+        // Start/Stop OpenCode Server
+        let startStopItem = NSMenuItem(title: "Start/Stop OpenCode Server", action: #selector(toggleServer), keyEquivalent: "s")
         startStopItem.target = self
         menu.addItem(startStopItem)
 
-        // Restart Server
-        let restartItem = NSMenuItem(title: "Restart Server", action: #selector(restartServer), keyEquivalent: "t")
+        // Restart OpenCode Server
+        let restartItem = NSMenuItem(title: "Restart OpenCode Server", action: #selector(restartServer), keyEquivalent: "t")
         restartItem.target = self
         menu.addItem(restartItem)
 
         menu.addItem(NSMenuItem.separator())
 
+        // Paperclip controls
+        let startStopPaperclipItem = NSMenuItem(title: "Start/Stop Paperclip Server", action: #selector(togglePaperclip), keyEquivalent: "p")
+        startStopPaperclipItem.target = self
+        menu.addItem(startStopPaperclipItem)
+
+        let restartPaperclipItem = NSMenuItem(title: "Restart Paperclip Server", action: #selector(restartPaperclip), keyEquivalent: "")
+        restartPaperclipItem.target = self
+        menu.addItem(restartPaperclipItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         // Open Web UI
-        let openItem = NSMenuItem(title: "Open Web UI (localhost:3000)", action: #selector(openWebUI), keyEquivalent: "o")
+        let openItem = NSMenuItem(title: "Open OpenCode UI (localhost:3000)", action: #selector(openWebUI), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(openItem)
+
+        let openPaperclipItem = NSMenuItem(title: "Open Paperclip UI (localhost:3100)", action: #selector(openPaperclipUI), keyEquivalent: "")
+        openPaperclipItem.target = self
+        menu.addItem(openPaperclipItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -101,42 +147,105 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.startServer()
             }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self else { return }
+            if !self.isPaperclipRunning {
+                self.startPaperclip()
+            }
+        }
+    }
+
+    // MARK: - State handling
+
+    /// Colours the menu bar icon and updates the status text.
+    private func applyState(_ state: AppState, detail: String) {
+        let symbol: String
+        let color: NSColor
+        let title: String
+
+        switch state {
+        case .running:
+            symbol = "cpu.fill"
+            color = .systemGreen
+            title = "OpenCode Server: Running (port \(serverPort))"
+        case .error:
+            symbol = "exclamationmark.triangle.fill"
+            color = .systemRed
+            title = "OpenCode Server: Error – \(detail)"
+        case .stopped:
+            symbol = "cpu"
+            color = .systemGray
+            title = "OpenCode Server: Stopped"
+        }
+
+        statusMenuItem?.title = title
+        if let button = statusItem.button {
+            button.image = tintedImage(symbol, color: color, description: title)
+            button.toolTip = title
+        }
+    }
+
+    /// Returns an SF Symbol drawn in a fixed colour (not a template, so the colour is kept).
+    private func tintedImage(_ name: String, color: NSColor, description: String) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: description) else {
+            return nil
+        }
+        let config = NSImage.SymbolConfiguration(paletteColors: [color])
+        let image = base.withSymbolConfiguration(config)
+        image?.isTemplate = false
+        return image
     }
 
     private func checkAllStatus() {
-        let serverRunning = isServerRunningOnPort()
+        let serverRunning = isPortListening(serverPort)
+        let paperclipRunning = isPortListening(paperclipPort)
         let interceptorRunning = isInterceptorRunningCheck()
 
         isServerRunning = serverRunning
+        isPaperclipRunning = paperclipRunning
         isInterceptorRunning = interceptorRunning
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
 
-            // Update server status
+            // Update Paperclip status line
+            self.paperclipStatusMenuItem?.title = paperclipRunning
+                ? "Paperclip Server: Running (port \(self.paperclipPort))"
+                : "Paperclip Server: Stopped"
+
+            // Server is up: clear any pending start request
             if serverRunning {
-                self.statusMenuItem.title = "OpenCode Server: Running (port \(self.serverPort))"
-                if let button = self.statusItem.button {
-                    button.image = NSImage(systemSymbolName: "cpu.fill", accessibilityDescription: "OpenCode PAI Running")
-                    button.image?.isTemplate = true
-                }
-            } else {
-                self.statusMenuItem.title = "OpenCode Server: Stopped"
-                if let button = self.statusItem.button {
-                    button.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "OpenCode PAI Stopped")
-                    button.image?.isTemplate = true
-                }
+                self.startRequestedAt = nil
             }
+
+            // Decide state. Error = failed action, or start requested but server
+            // still not listening after the grace period.
+            let startFailed = !serverRunning
+                && (self.startRequestedAt.map { Date().timeIntervalSince($0) > self.startGracePeriod } ?? false)
+
+            let state: AppState
+            let detail: String
+            if let err = self.lastError {
+                state = .error
+                detail = err
+            } else if startFailed {
+                state = .error
+                detail = "server did not start"
+            } else if serverRunning {
+                state = .running
+                detail = ""
+            } else {
+                state = .stopped
+                detail = ""
+            }
+
+            self.applyState(state, detail: detail)
 
             // Update interceptor status (find the menu item)
             if let menu = self.statusItem.menu {
                 for item in menu.items {
                     if item.title.hasPrefix("Interceptor:") {
-                        if interceptorRunning {
-                            item.title = "Interceptor: Running"
-                        } else {
-                            item.title = "Interceptor: Stopped"
-                        }
+                        item.title = interceptorRunning ? "Interceptor: Running" : "Interceptor: Stopped"
                         break
                     }
                 }
@@ -144,10 +253,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func isServerRunningOnPort() -> Bool {
+    private func isPortListening(_ port: Int) -> Bool {
         let task = Process()
         task.launchPath = "/usr/sbin/lsof"
-        task.arguments = ["-i", ":\(serverPort)", "-sTCP:LISTEN"]
+        task.arguments = ["-i", ":\(port)", "-sTCP:LISTEN"]
 
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -181,9 +290,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refreshOllamaModels() {
+        runRefreshScript(path: refreshScriptPath, successTitle: "✅ Ollama Models Refreshed")
+    }
+
+    @objc private func refreshAllModels() {
+        runRefreshScript(path: refreshAllScriptPath, successTitle: "✅ All Model Catalogs Refreshed")
+    }
+
+    private func runRefreshScript(path: String, successTitle: String) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = [refreshScriptPath]
+        task.arguments = [path]
         task.environment = ProcessInfo.processInfo.environment
 
         let outputPipe = Pipe()
@@ -199,11 +316,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
             let output = String(data: outputData, encoding: .utf8) ?? ""
             let error = String(data: errorData, encoding: .utf8) ?? ""
+            let succeeded = task.terminationStatus == 0
 
             DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+
+                if succeeded {
+                    self.lastError = nil
+                } else {
+                    let message = error.isEmpty ? output : error
+                    self.lastError = "Refresh failed: " + (message.split(separator: "\n").first.map(String.init) ?? "unknown error")
+                }
+                self.checkAllStatus()
+
                 let alert = NSAlert()
-                if task.terminationStatus == 0 {
-                    alert.messageText = "✅ Ollama Models Refreshed"
+                if succeeded {
+                    alert.messageText = successTitle
                     alert.informativeText = output
                     alert.alertStyle = .informational
                 } else {
@@ -215,7 +343,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.runModal()
             }
         } catch {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                self?.lastError = "Refresh script could not run"
+                self?.checkAllStatus()
+
                 let alert = NSAlert()
                 alert.messageText = "❌ Failed to run refresh script"
                 alert.informativeText = error.localizedDescription
@@ -235,6 +366,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startServer() {
+        // Record the request on the main thread so the grace period applies
+        startRequestedAt = Date()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
@@ -258,10 +392,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             task.standardOutput = FileHandle.nullDevice
             task.standardError = FileHandle.nullDevice
 
+            var launchFailed = false
             do {
                 try task.run()
             } catch {
-                // Silently fail
+                launchFailed = true
+            }
+
+            DispatchQueue.main.async {
+                if launchFailed {
+                    self.lastError = "Could not launch opencode"
+                } else {
+                    self.lastError = nil
+                }
             }
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
@@ -271,6 +414,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopServer() {
+        // User asked for a stop: no start is pending any more
+        startRequestedAt = nil
+
         let task = Process()
         task.launchPath = "/usr/bin/pkill"
         task.arguments = ["-f", "opencode serve.*port \(serverPort)"]
@@ -295,6 +441,111 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self?.checkAllStatus()
             }
+        }
+    }
+
+    // MARK: - Paperclip server control
+
+    @objc private func togglePaperclip() {
+        if isPaperclipRunning {
+            stopPaperclip(wait: false)
+        } else {
+            startPaperclip()
+        }
+    }
+
+    /// True if a Paperclip server process already exists (prevents duplicate starts).
+    private func paperclipServerProcessRunning() -> Bool {
+        let task = Process()
+        task.launchPath = "/usr/bin/pgrep"
+        task.arguments = ["-f", paperclipPattern]
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        do {
+            try task.run()
+            task.waitUntilExit()
+            return task.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    private func startPaperclip() {
+        // Never spawn a second server: the menu action and auto-start can race.
+        if paperclipServerProcessRunning() {
+            DispatchQueue.main.async { self.checkAllStatus() }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            var env = ProcessInfo.processInfo.environment
+            let homePath = NSHomeDirectory()
+            env["HOME"] = homePath
+            env["PAPERCLIP_HOME"] = "\(homePath)/.paperclip"
+            env["TRUST_PROXY"] = "100.65.241.25"
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/node")
+            task.arguments = [self.paperclipEntry]
+            task.currentDirectoryURL = URL(fileURLWithPath: self.paperclipDir)
+            task.environment = env
+
+            if !FileManager.default.fileExists(atPath: self.paperclipLog) {
+                FileManager.default.createFile(atPath: self.paperclipLog, contents: nil)
+            }
+            if let handle = FileHandle(forWritingAtPath: self.paperclipLog) {
+                handle.seekToEndOfFile()
+                task.standardOutput = handle
+                task.standardError = handle
+            }
+
+            do {
+                try task.run()
+            } catch {
+                DispatchQueue.main.async { self.lastError = "Could not launch Paperclip" }
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { self.checkAllStatus() }
+        }
+    }
+
+    /// Stops the Paperclip server. `wait: true` blocks until the process is gone
+    /// (used from applicationWillTerminate).
+    private func stopPaperclip(wait: Bool) {
+        let term = Process()
+        term.launchPath = "/usr/bin/pkill"
+        term.arguments = ["-f", paperclipPattern]
+        try? term.run()
+        if wait { term.waitUntilExit() }
+
+        // Escalate to SIGKILL after a grace period.
+        let hard = Process()
+        hard.launchPath = "/bin/sh"
+        hard.arguments = ["-c", "sleep 2; pkill -9 -f '\(paperclipPattern)' 2>/dev/null || true"]
+        try? hard.run()
+        if wait { hard.waitUntilExit() }
+
+        isPaperclipRunning = false
+        if !wait {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.checkAllStatus()
+            }
+        }
+    }
+
+    @objc private func restartPaperclip() {
+        stopPaperclip(wait: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.startPaperclip()
+        }
+    }
+
+    @objc private func openPaperclipUI() {
+        if let url = URL(string: "http://localhost:\(paperclipPort)") {
+            NSWorkspace.shared.open(url)
         }
     }
 
