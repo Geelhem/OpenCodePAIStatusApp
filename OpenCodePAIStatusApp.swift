@@ -21,6 +21,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let startGracePeriod: TimeInterval = 15.0
 
     private let serverPort = 3000
+    private let serverHostname = "0.0.0.0"
+    private let serverLog = "/tmp/opencode-server.log"
+    private let serverAuthEnvPath = NSHomeDirectory() + "/.config/opencode/server-auth.env"
+    private let serverWorkingDirectory = "/Volumes/GCMC_user_data/Users/Gee/ai_lab/PAI"
 
     // Paperclip server (managed alongside OpenCode)
     private let paperclipPort = 3100
@@ -114,7 +118,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
 
         // Open Web UI
-        let openItem = NSMenuItem(title: "Open OpenCode UI (localhost:3000)", action: #selector(openWebUI), keyEquivalent: "o")
+        let openItem = NSMenuItem(title: "Open OpenCode UI (0.0.0.0:3000)", action: #selector(openWebUI), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(openItem)
 
@@ -385,12 +389,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             env["PATH"] = additionalPaths.joined(separator: ":") + ":/usr/bin:/bin"
             env["HOME"] = homePath
 
+            // Load server auth credentials from server-auth.env
+            if let authContents = try? String(contentsOfFile: self.serverAuthEnvPath, encoding: .utf8) {
+                for line in authContents.split(separator: "\n") {
+                    let parts = line.split(separator: "=", maxSplits: 1)
+                    if parts.count == 2 {
+                        let key = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                        let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                        if !key.isEmpty {
+                            env[key] = value
+                        }
+                    }
+                }
+            }
+
             let task = Process()
             task.executableURL = URL(fileURLWithPath: opencodePath)
-            task.arguments = ["serve", "--port", "\(self.serverPort)", "--cors"]
+            task.arguments = ["serve", "--port", "\(self.serverPort)", "--hostname", self.serverHostname]
             task.environment = env
-            task.standardOutput = FileHandle.nullDevice
-            task.standardError = FileHandle.nullDevice
+            task.currentDirectoryURL = URL(fileURLWithPath: self.serverWorkingDirectory)
+
+            // Redirect output to log file
+            if !FileManager.default.fileExists(atPath: self.serverLog) {
+                FileManager.default.createFile(atPath: self.serverLog, contents: nil)
+            }
+            if let handle = FileHandle(forWritingAtPath: self.serverLog) {
+                handle.seekToEndOfFile()
+                task.standardOutput = handle
+                task.standardError = handle
+            } else {
+                task.standardOutput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+            }
 
             var launchFailed = false
             do {
@@ -551,6 +581,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openWebUI() {
         if let url = URL(string: "http://localhost:\(serverPort)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openWebUILAN() {
+        if let url = URL(string: "http://192.168.8.187:\(serverPort)") {
             NSWorkspace.shared.open(url)
         }
     }
